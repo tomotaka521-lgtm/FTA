@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>FTAエディタ</title>
+<style>
+body{margin:0;font-family:system-ui,sans-serif;background:#f1f5f9;color:#0f172a}
+header{display:flex;flex-wrap:wrap;gap:6px;padding:8px;background:#1e3a8a;align-items:center}
+header input{flex:1;min-width:180px;font-size:16px}#status{color:#fff;font-size:12px}
+button,input,select,textarea{font:inherit;padding:6px 10px;border:1px solid #94a3b8;border-radius:6px;background:#fff;color:inherit}
+button{cursor:pointer}.on{background:#2563eb;color:#fff}.danger{color:#b91c1c}
+main{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:10px;padding:10px}
+@media(max-width:700px){main{grid-template-columns:1fr}}
+section,aside{background:#fff;border-radius:8px;padding:10px;min-width:0}
+aside{display:flex;flex-direction:column;gap:8px}label{display:flex;flex-direction:column;font-size:13px;gap:2px}
+nav,.bar{display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap}
+.row{display:flex;gap:8px;align-items:center;padding-top:6px;padding-bottom:6px;border-bottom:1px solid #e2e8f0;cursor:pointer}
+.row.ok{background:#dcfce7}.row.ng{background:#fee2e2}.row.sel{outline:2px solid #2563eb;outline-offset:-2px}
+.nm{flex:1;overflow-wrap:anywhere}.tag{font-size:11px;border-radius:4px;padding:2px 6px;background:#e2e8f0}.tag.AND,.tag.OR{background:#1e3a8a;color:#fff}
+.st button{padding:3px 8px;margin-right:4px;font-size:12px}.st [data-st=ok].on{background:#15803d}.st [data-st=ng].on{background:#b91c1c}
+.scroll{overflow:auto}table{border-collapse:collapse;font-size:13px}td,th{border:1px solid #cbd5e1;padding:4px 8px}
+.warn{color:#b91c1c}.big{font-size:20px;font-weight:bold}.hint{font-size:12px;color:#64748b}
+#toast{position:fixed;bottom:12px;left:12px;right:12px;background:#0f172a;color:#fff;padding:10px;border-radius:8px}
+</style></head><body>
+<header><input id="title" aria-label="タイトル"><button data-a="undo">戻す</button><button data-a="redo">やり直す</button><button data-a="new">新規</button><button data-a="reset">OK/NG消去</button><button data-a="export">JSON保存</button><button data-a="import">読込</button><button data-a="share" id="share"></button><span id="status"></span></header>
+<main><section><nav><button data-tab="tree">ツリー・調査</button><button data-tab="fig">FT図</button><button data-tab="res">解析</button></nav><div id="view"></div></section><aside id="detail"></aside></main>
+<input type="file" id="file" accept=".json" hidden><div id="toast" hidden></div>
+<script>
+// ▼共同編集を使う場合だけ、Supabaseの値を入れる（service_roleキーは絶対に入れない）
+const SUPABASE_URL='';
+const SUPABASE_ANON_KEY='';
+// ---- 解析ロジック ----
+const LIMIT={nodes:300,bdd:60000,cuts:5000};
+function sanitize(d){
+  const okId=k=>/^[A-Za-z0-9_-]{1,40}$/.test(k)&&!['__proto__','constructor','prototype'].includes(k);
+  const str=(v,n)=>String(v??'').slice(0,n);
+  if(!d||typeof d!=='object'||!d.nodes||!okId(d.top)||!Object.hasOwn(d.nodes,d.top))throw new Error('FTAのデータではありません');
+  const nodes={};
+  for(const [k,n] of Object.entries(d.nodes).slice(0,LIMIT.nodes)){
+    if(!okId(k)||!n)continue;
+    const p=Number(n.p);
+    nodes[k]={name:str(n.name,100),type:['AND','OR','BASIC'].includes(n.type)?n.type:'BASIC',
+      children:Array.isArray(n.children)?[...new Set(n.children.filter(c=>typeof c==='string'&&okId(c)))]:[],
+      p:n.p===''||n.p==null||!(p>=0&&p<=1)?'':p,
+      check:str(n.check,500),tool:str(n.tool,200),note:str(n.note,500),
+      status:['ok','ng'].includes(n.status)?n.status:''};
+  }
+  for(const n of Object.values(nodes))n.children=n.children.filter(c=>Object.hasOwn(nodes,c));
+  return{title:str(d.title,100),top:d.top,nodes};
+}
+function reaches(nodes,from,to,seen=new Set()){
+  if(from===to)return true;
+  if(seen.has(from)||!nodes[from])return false;
+  seen.add(from);
+  return nodes[from].type!=='BASIC'&&nodes[from].children.some(c=>reaches(nodes,c,to,seen));
+}
+function analyze(doc){
+  const N=doc.nodes;
+  // 循環・空ゲート・未入力の確認
+  const state={},vars=[];
+  (function walk(id){
+    if(state[id]===1)throw new Error('循環しています: '+N[id].name);
+    if(state[id]===2)return;
+    state[id]=1;const n=N[id];
+    if(n.type==='BASIC')vars.push(id);
+    else{ if(!n.children.length)throw new Error('子がないゲートがあります: '+n.name); n.children.forEach(walk); }
+    state[id]=2;
+  })(doc.top);
+  // 最小カットセット
+  const minimize=sets=>{
+    sets.sort((a,b)=>a.length-b.length);
+    const out=[];
+    for(const s of sets){const h=new Set(s);if(!out.some(o=>o.every(x=>h.has(x))))out.push(s);}
+    if(out.length>LIMIT.cuts)throw new Error('カットセットが多すぎます（上限'+LIMIT.cuts+'）');
+    return out;
+  };
+  const memo={};
+  const cuts=(function cs(id){
+    if(memo[id])return memo[id];
+    const n=N[id];let r;
+    if(n.type==='BASIC')r=[[id]];
+    else if(n.type==='OR')r=minimize(n.children.flatMap(cs));
+    else r=n.children.map(cs).reduce((acc,next)=>{
+      if(acc.length*next.length>200000)throw new Error('組み合わせが多すぎます');
+      return minimize(acc.flatMap(a=>next.map(b=>[...new Set([...a,...b])])));
+    },[[]]);
+    return memo[id]=r;
+  })(doc.top);
+  const missing=vars.filter(v=>N[v].p==='');
+  if(missing.length)return{cuts,vars,missing,P:null,imp:[]};
+  // BDDで正確な確率（同じ事象の繰り返しに対応）
+  const tbl=[null,null],uniq=new Map(),cache=new Map();
+  const mk=(v,lo,hi)=>{
+    if(lo===hi)return lo;
+    const k=v+','+lo+','+hi;
+    if(!uniq.has(k)){if(tbl.length>LIMIT.bdd)throw new Error('計算の上限を超えました');uniq.set(k,tbl.push([v,lo,hi])-1);}
+    return uniq.get(k);
+  };
+  const level=i=>i<2?Infinity:tbl[i][0];
+  const apply=(op,a,b)=>{
+    if(op==='AND'){if(a===0||b===0)return 0;if(a===1)return b;if(b===1)return a;}
+    else{if(a===1||b===1)return 1;if(a===0)return b;if(b===0)return a;}
+    if(a===b)return a;
+    const k=op+Math.min(a,b)+','+Math.max(a,b);
+    if(cache.has(k))return cache.get(k);
+    const v=Math.min(level(a),level(b));
+    const sp=x=>level(x)===v?[tbl[x][1],tbl[x][2]]:[x,x];
+    const [a0,a1]=sp(a),[b0,b1]=sp(b);
+    const r=mk(v,apply(op,a0,b0),apply(op,a1,b1));
+    cache.set(k,r);return r;
+  };
+  const bm={};
+  const root=(function build(id){
+    if(bm[id]!==undefined)return bm[id];
+    const n=N[id];
+    return bm[id]=n.type==='BASIC'?mk(vars.indexOf(id),0,1):n.children.map(build).reduce((a,b)=>apply(n.type,a,b));
+  })(doc.top);
+  const prob=(fix,val)=>{
+    const m=new Map([[0,0],[1,1]]);
+    return(function f(i){
+      if(m.has(i))return m.get(i);
+      const [v,lo,hi]=tbl[i],p=v===fix?val:N[vars[v]].p;
+      const r=(1-p)*f(lo)+p*f(hi);m.set(i,r);return r;
+    })(root);
+  };
+  const P=prob(-1,0);
+  const imp=vars.map((id,i)=>{
+    const p1=prob(i,1),p0=prob(i,0);
+    return{id,birnbaum:p1-p0,fv:P?(P-p0)/P:0,raw:P?p1/P:0,rrw:p0?P/p0:Infinity};
+  }).sort((a,b)=>b.fv-a.fv||b.birnbaum-a.birnbaum);
+  return{cuts,vars,missing,P,imp};
+}
+// ---- 共同編集の3方向マージ ----
+function merge(base,mine,theirs,keepMine){
+  const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  const conflicts=[],nodes={};
+  const pick=(b,m,t,label)=>{
+    if(same(m,b))return t;
+    if(same(t,b)||same(m,t))return m;
+    conflicts.push(label);return keepMine?m:t;
+  };
+  for(const k of new Set([...Object.keys(mine.nodes),...Object.keys(theirs.nodes)])){
+    const v=pick(base.nodes[k],mine.nodes[k],theirs.nodes[k],(mine.nodes[k]||theirs.nodes[k]).name);
+    if(v)nodes[k]=structuredClone(v);
+  }
+  if(!nodes[theirs.top])nodes[theirs.top]=structuredClone(theirs.nodes[theirs.top]);
+  for(const n of Object.values(nodes))n.children=n.children.filter(c=>nodes[c]);
+  return{doc:{title:pick(base.title,mine.title,theirs.title,'タイトル'),top:theirs.top,nodes},conflicts};
+}
+// ---- 画面 ----
+const $=s=>document.querySelector(s);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const uid=()=>'e'+Array.from(crypto.getRandomValues(new Uint8Array(6)),b=>b.toString(16).padStart(2,'0')).join('');
+const node=(name,type='BASIC',children=[],x={})=>({name,type,children,p:'',check:'',tool:'',note:'',status:'',...x});
+const sample=()=>({title:'高電圧系が起動しない（例）',top:'top',nodes:{
+  top:node('高電圧系が起動しない','OR',['lv','sdc','pre']),
+  lv:node('低電圧電源がない','OR',['bat','fuse']),
+  sdc:node('シャットダウン回路が開いている','OR',['estop','imd','bms']),
+  pre:node('プリチャージが完了しない','OR',['res','relay']),
+  bat:node('LVバッテリー電圧低下','BASIC',[],{p:0.05,check:'端子電圧を測る',tool:'テスター'}),
+  fuse:node('ヒューズ切れ','BASIC',[],{p:0.02,check:'導通を確認',tool:'テスター'}),
+  estop:node('非常停止ボタンが押されたまま','BASIC',[],{p:0.05,check:'全ボタンを目視'}),
+  imd:node('IMDが作動','BASIC',[],{p:0.03,check:'表示灯を確認し、絶縁抵抗を測定（有資格者）',tool:'絶縁抵抗計'}),
+  bms:node('BMS/AMSが作動','BASIC',[],{p:0.04,check:'エラーログを確認',tool:'PC'}),
+  res:node('プリチャージ抵抗の断線','BASIC',[],{p:0.01,check:'HVを遮断し残留電圧ゼロを確認してから抵抗値を測定',tool:'テスター、絶縁手袋'}),
+  relay:node('リレーの動作不良','BASIC',[],{p:0.02,check:'動作音とコイル電圧を確認',tool:'テスター'})}});
+const blank=()=>({title:'新しいFT',top:'top',nodes:{top:node('トップ事象','OR')}});
+const store={get:k=>{try{return localStorage.getItem(k)}catch{return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch{toast('端末に保存できません。JSONで保存してください')}}};
+const hash=new URLSearchParams(location.hash.slice(1));
+let room=hash.get('room'),key=hash.get('key'),base=null,version=0,syncing=false;
+const lsKey=()=>'fta:'+(room||'local');
+let doc;try{doc=sanitize(JSON.parse(store.get(lsKey())))}catch{doc=sample()}
+if(room)try{const s=JSON.parse(store.get(lsKey()+':base'));base=sanitize(s.base);version=s.version}catch{}
+const saveBase=()=>store.set(lsKey()+':base',JSON.stringify({base,version}));
+let sel=doc.top,tab='tree',zoom=1,undo=[],redo=[],result=null,error='';
+const cloud=()=>SUPABASE_URL&&SUPABASE_ANON_KEY;
+function toast(m){const t=$('#toast');t.textContent=m;t.hidden=false;clearTimeout(t._h);t._h=setTimeout(()=>t.hidden=true,4000);}
+function save(){store.set(lsKey(),JSON.stringify(doc));}
+function change(fn){
+  const before=JSON.stringify(doc);fn();
+  if(JSON.stringify(doc)===before)return;
+  undo.push(before);if(undo.length>100)undo.shift();redo=[];save();render();
+}
+function history(from,to){if(!from.length)return;to.push(JSON.stringify(doc));doc=JSON.parse(from.pop());save();render();}
+// 表示ID（辿った順）
+function labels(){
+  const m={};let g=0,b=0;
+  (function walk(id){if(m[id])return;const n=doc.nodes[id];m[id]=n.type==='BASIC'?'B'+(++b):'G'+(++g);if(n.type!=='BASIC')n.children.forEach(walk);})(doc.top);
+  for(const id in doc.nodes)if(!m[id])m[id]='未接続';
+  return m;
+}
+function treeHTML(L){
+  const rows=[];
+  (function walk(id,depth,parent,path){
+    const n=doc.nodes[id];
+    rows.push(`<div class="row ${id===sel?'sel':''} ${n.status}" style="padding-left:${depth*18+8}px" data-id="${id}" data-parent="${parent}">
+      <span class="tag ${n.type}">${n.type==='BASIC'?L[id]:n.type}</span><span class="nm">${esc(n.name)}</span>
+      ${n.type==='BASIC'?`<span class="st"><button data-st="ok" class="${n.status==='ok'?'on':''}">OK</button><button data-st="ng" class="${n.status==='ng'?'on':''}">NG</button></span>`:''}</div>`);
+    if(n.type!=='BASIC'&&!path.has(id)){path.add(id);n.children.forEach(c=>walk(c,depth+1,id,path));path.delete(id);}
+  })(doc.top,0,'',new Set());
+  const used=new Set([doc.top]);Object.values(doc.nodes).forEach(n=>n.children.forEach(c=>used.add(c)));
+  const orphans=Object.keys(doc.nodes).filter(k=>!used.has(k));
+  if(orphans.length)rows.push('<h3>未接続の事象</h3>'+orphans.map(k=>`<div class="row ${k===sel?'sel':''}" data-id="${k}" data-parent=""><span class="nm">${esc(doc.nodes[k].name)}</span></div>`).join(''));
+  return rows.join('');
+}
+// FT図（SVG）。共通原因は参照元ごとに描く
+function diagram(L){
+  const W=150,H=58,GX=14,GY=52;let x=0,maxD=0,count=0,out='',lines='';
+  (function place(id,d,path){
+    if(++count>600)return null;
+    const n=doc.nodes[id];maxD=Math.max(maxD,d);
+    let kids=[];
+    if(n.type!=='BASIC'&&!path.has(id)){path.add(id);kids=n.children.map(c=>place(c,d+1,path)).filter(v=>v!==null);path.delete(id);}
+    let cx;
+    if(kids.length)cx=(kids[0]+kids[kids.length-1])/2;else{cx=x+W/2;x+=W+GX;}
+    const y=d*(H+GY)+4;
+    if(kids.length){const my=y+H+GY*0.6;lines+=`<path d="M${cx} ${y+H}V${my}M${Math.min(cx,kids[0])} ${my}H${Math.max(cx,kids[kids.length-1])}${kids.map(k=>`M${k} ${my}V${y+H+GY}`).join('')}" fill="none" stroke="#64748b"/>`;}
+    const fill=n.status==='ng'?'#fecaca':n.status==='ok'?'#bbf7d0':n.type==='BASIC'?'#ffffff':'#dbeafe';
+    const name=[...n.name],l1=name.slice(0,11).join(''),l2=name.length>22?name.slice(11,21).join('')+'…':name.slice(11).join('');
+    out+=`<g data-id="${id}" style="cursor:pointer"><rect x="${cx-W/2}" y="${y}" width="${W}" height="${H}" rx="${n.type==='BASIC'?26:5}" fill="${fill}" stroke="${id===sel?'#2563eb':'#475569'}" stroke-width="${id===sel?3:1}"/>
+    <text x="${cx}" y="${y+14}" font-size="10" fill="#64748b" text-anchor="middle">${L[id]}${n.p!==''&&n.type==='BASIC'?' p='+n.p:''}</text>
+    <text x="${cx}" y="${y+31}" font-size="12" fill="#0f172a" text-anchor="middle">${esc(l1)}</text><text x="${cx}" y="${y+46}" font-size="12" fill="#0f172a" text-anchor="middle">${esc(l2)}</text></g>`;
+    if(n.type!=='BASIC')out+=`<rect x="${cx-20}" y="${y+H+5}" width="40" height="17" rx="8" fill="#1e3a8a"/><text x="${cx}" y="${y+H+17}" font-size="10" fill="#fff" text-anchor="middle">${n.type}</text>`;
+    return cx;
+  })(doc.top,0,new Set());
+  const w=Math.max(x,W),h=maxD*(H+GY)+H+34;
+  return{w,h,svg:`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w*zoom}" height="${h*zoom}" font-family="sans-serif">${lines}${out}</svg>`};
+}
+const fmt=v=>v===Infinity?'∞':v===0?'0':v<0.001?v.toExponential(2):v.toFixed(4);
+function resultHTML(L){
+  if(error)return`<p class="warn">${esc(error)}</p>`;
+  const r=result,N=doc.nodes;
+  const top=r.P===null?`<p class="warn">確率が未入力: ${r.missing.map(i=>esc(N[i].name)).join('、')}</p>`:`<p class="big">トップ事象確率 ${fmt(r.P)}</p>`;
+  return top+`<h3>最小カットセット（${r.cuts.length}件）</h3><ol>${r.cuts.slice(0,200).map(c=>`<li>${c.map(i=>esc(L[i]+' '+N[i].name)).join(' ＋ ')}</li>`).join('')}</ol>`
+   +(r.imp.length?`<h3>重要度</h3><div class="scroll"><table><tr><th>事象</th><th>FV</th><th>Birnbaum</th><th>RAW</th><th>RRW</th></tr>${r.imp.map(i=>`<tr><td>${esc(N[i.id].name)}</td><td>${fmt(i.fv)}</td><td>${fmt(i.birnbaum)}</td><td>${fmt(i.raw)}</td><td>${fmt(i.rrw)}</td></tr>`).join('')}</table></div>`:'')
+   +'<p class="hint">基本事象は互いに独立と仮定しています。FVは、その事象が起きないとした場合の確率の減少割合です。</p>';
+}
+function detailHTML(){
+  const n=doc.nodes[sel];
+  const f=(k,l,area)=>`<label>${l}${area?`<textarea data-f="${k}">${esc(n[k])}</textarea>`:`<input data-f="${k}" value="${esc(n[k])}">`}</label>`;
+  const others=Object.keys(doc.nodes).filter(k=>k!==sel&&k!==doc.top&&!n.children.includes(k)&&!reaches(doc.nodes,k,sel));
+  return f('name','事象名')+`<label>種類<select data-f="type">${[['BASIC','基本事象'],['OR','ORゲート'],['AND','ANDゲート']].map(([v,t])=>`<option value="${v}" ${n.type===v?'selected':''}>${t}</option>`).join('')}</select></label>`
+  +(n.type==='BASIC'?f('p','発生確率（0〜1）')+f('check','確認方法',1)+f('tool','必要な工具'):'')+f('note','メモ',1)
+  +(n.type==='BASIC'?'':`<button data-a="add">＋子の事象</button><label>既存の事象を子にする（共通原因）<select data-a="link"><option value="">選択…</option>${others.map(k=>`<option value="${k}">${esc(doc.nodes[k].name)}</option>`).join('')}</select></label>`)
+  +(sel===doc.top?'':'<button data-a="unlink">親から外す</button><button data-a="del" class="danger">この事象を削除</button>');
+}
+function render(){
+  if(!doc.nodes[sel])sel=doc.top;
+  const L=labels();
+  try{result=analyze(doc);error='';}catch(e){result=null;error=e.message;}
+  if(document.activeElement!==$('#title'))$('#title').value=doc.title;
+  document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.tab===tab));
+  const v=$('#view');
+  v.innerHTML=tab==='tree'?treeHTML(L):tab==='fig'?`<div class="bar"><button data-a="zin">拡大</button><button data-a="zout">縮小</button><button data-a="svg">SVG保存</button><button data-a="png">PNG保存</button></div><div class="scroll">${diagram(L).svg}</div>`:resultHTML(L);
+  $('#detail').innerHTML=detailHTML();
+  $('#share').textContent=room?'リンクをコピー':'共同編集を始める';
+}
+function download(name,blob){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);}
+const fileName=ext=>(doc.title.replace(/[\\/:*?"<>|]/g,'')||'fta')+'.'+ext;
+document.addEventListener('click',e=>{
+  const t=e.target.closest('[data-tab],[data-a],[data-st],[data-id]');if(!t||t.tagName==='SELECT')return;
+  const a=t.dataset.a;
+  if(t.dataset.st){const id=t.closest('[data-id]').dataset.id;return change(()=>{const n=doc.nodes[id];n.status=n.status===t.dataset.st?'':t.dataset.st;});}
+  if(t.dataset.tab){tab=t.dataset.tab;return render();}
+  if(t.dataset.id){sel=t.dataset.id;return render();}
+  if(a==='add')change(()=>{if(Object.keys(doc.nodes).length>=LIMIT.nodes)return toast('事象数の上限です');const id=uid();doc.nodes[id]=node('新しい事象');doc.nodes[sel].children.push(id);sel=id;});
+  if(a==='unlink')change(()=>{for(const n of Object.values(doc.nodes))n.children=n.children.filter(c=>c!==sel);});
+  if(a==='del'&&confirm('削除しますか？（子は未接続として残ります）'))change(()=>{delete doc.nodes[sel];for(const n of Object.values(doc.nodes))n.children=n.children.filter(c=>c!==sel);sel=doc.top;});
+  if(a==='undo')history(undo,redo);
+  if(a==='redo')history(redo,undo);
+  if(a==='zin'){zoom=Math.min(zoom*1.25,3);render();}
+  if(a==='zout'){zoom=Math.max(zoom/1.25,.25);render();}
+  if(a==='new'&&confirm('今の内容を消して新規作成しますか？'))change(()=>{doc=blank();sel='top';});
+  if(a==='reset'&&confirm('全部のOK/NGを消しますか？'))change(()=>Object.values(doc.nodes).forEach(n=>n.status=''));
+  if(a==='export')download(fileName('json'),new Blob([JSON.stringify(doc,null,2)],{type:'application/json'}));
+  if(a==='import')$('#file').click();
+  if(a==='svg'||a==='png'){
+    const z=zoom;zoom=1;const d=diagram(labels());zoom=z;
+    const blob=new Blob([d.svg],{type:'image/svg+xml'});
+    if(a==='svg')return download(fileName('svg'),blob);
+    const img=new Image(),url=URL.createObjectURL(blob);
+    img.onload=()=>{const c=document.createElement('canvas'),s=Math.min(2,8000/d.w);c.width=d.w*s;c.height=d.h*s;const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);g.drawImage(img,0,0,c.width,c.height);c.toBlob(b=>download(fileName('png'),b));URL.revokeObjectURL(url);};
+    img.src=url;
+  }
+  if(a==='share')share();
+});
+document.addEventListener('change',e=>{
+  const t=e.target;
+  if(t.id==='title')return change(()=>doc.title=t.value);
+  if(t.id==='file'){const f=t.files[0];if(f)f.text().then(s=>{const d=sanitize(JSON.parse(s));change(()=>{doc=d;sel=d.top;});}).catch(x=>toast('読み込めません: '+x.message));t.value='';return;}
+  if(t.dataset.a==='link'&&t.value)return change(()=>doc.nodes[sel].children.push(t.value));
+  const f=t.dataset.f;if(!f)return;
+  change(()=>{const n=doc.nodes[sel];
+    if(f==='p'){const v=t.value.trim();if(v!==''&&!(Number(v)>=0&&Number(v)<=1))return toast('0〜1の数値を入れてください');n.p=v===''?'':Number(v);}
+    else n[f]=t.value;
+  });
+});
+// ---- 共同編集 ----
+async function rpc(fn,body){
+  const r=await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`,{method:'POST',headers:{apikey:SUPABASE_ANON_KEY,Authorization:'Bearer '+SUPABASE_ANON_KEY,'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(!r.ok)throw new Error('通信エラー '+r.status);
+  return r.json();
+}
+async function share(){
+  if(room){return navigator.clipboard.writeText(location.href).then(()=>toast('コピーしました。リンクを知る人は誰でも編集できます'),()=>prompt('このリンクを共有',location.href));}
+  if(!cloud())return toast('共同編集にはSupabaseの設定が必要です（手順書を参照）');
+  const id=crypto.randomUUID(),k=uid().slice(1)+uid().slice(1)+uid().slice(1);
+  try{await rpc('create_room',{p_id:id,p_key:k,p_data:doc});}catch(e){return toast(e.message);}
+  room=id;key=k;base=structuredClone(doc);version=1;save();saveBase();
+  location.hash=new URLSearchParams({room,key});render();toast('共有を開始しました。もう一度押すとリンクをコピーします');
+}
+async function sync(){
+  if(!room||!cloud()||syncing)return;
+  const typing=()=>['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName);
+  if(typing())return;  // 入力中は置き換えない
+  syncing=true;
+  try{
+    const r=await rpc('get_room',{p_id:room,p_key:key});
+    if(!r)throw new Error('共有ルームが見つかりません');
+    if(typing())return;
+    const theirs=sanitize(r.data);
+    if(!base){base=theirs;version=r.version;doc=structuredClone(theirs);save();saveBase();render();}
+    else{
+      if(r.version!==version){
+        let m=merge(base,doc,theirs,false);
+        if(m.conflicts.length&&confirm('同じ項目が同時に編集されました: '+m.conflicts.join('、')+'\nOK=自分の内容を残す / キャンセル=相手の内容にする'))m=merge(base,doc,theirs,true);
+        doc=m.doc;base=theirs;version=r.version;undo=[];redo=[];save();saveBase();render();
+      }
+      if(JSON.stringify(doc)!==JSON.stringify(base)){
+        const sent=structuredClone(doc);
+        const v=await rpc('save_room',{p_id:room,p_key:key,p_data:sent,p_version:version});
+        if(v){base=sent;version=v;saveBase();}
+      }
+    }
+    $('#status').textContent=JSON.stringify(doc)===JSON.stringify(base)?'同期済み':'未同期';
+  }catch(e){$('#status').textContent=e.message+'（閉じる前にJSON保存を）';}
+  finally{syncing=false;}
+}
+window.addEventListener('hashchange',()=>{const h=new URLSearchParams(location.hash.slice(1));if(h.get('room')!==room)location.reload();});
+render();
+$('#status').textContent=room?(cloud()?'接続中…':'Supabase未設定'):'この端末に保存';
+sync();setInterval(sync,2000);
+
+</script></body></html>
